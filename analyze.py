@@ -62,6 +62,13 @@ for check in checks:
               f"{'' if mode == 'alone' else f'{100 * luck(len(fixed), len(broke)):.0f}%':>8}")
     print("*  harder questions count for more (one point per step)\n** chance of a fixed/broke split this uneven by pure luck. Under 5% is worth getting excited about")
 
+    print("\nHOW FAST? (main model tokens, only on questions both got right)")
+    for mode in ["random_wait", "checker_wait", "checker_edit"]:
+        both = [(a["main_tokens"], b["main_tokens"]) for a, b in zip(saved.get((check, mode), []), base) if a["right"] and b["right"]]
+        if both:
+            x, y = (sum(v) / len(both) for v in zip(*both))
+            print(f"  {mode}: {x:.0f} tokens, alone {y:.0f} ({100 * (x - y) / y:+.0f}%), over {len(both)} questions")
+
     runs = saved.get((check, "checker_edit"))
     if not runs: continue
     pairs = list(zip(runs, base))
@@ -86,3 +93,47 @@ for check in checks:
             job, before, after = a["edits"][0]
             print(f"\n--- {title} ({steps(a['q'])} steps) {a['q']}\n[watching for] {job}\n[first piece it rewrote] {short(before)}\n[rewrite] {short(after)}\n[answers] correct {a['gold']:g}, alone {b['answer']}, with checker {a['answer']}")
 print("\n===== TO HERE =====")
+
+
+def chart(check):
+    "One panel per version. The same question sits in the same place in every panel, easiest on the left."
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Patch
+    from matplotlib.lines import Line2D
+    RIGHT, WRONG, INK, SOFT = "#257de0", "#f47230", "#191919", "#666666"
+    names = {"alone": "alone", "random_wait": 'random "Wait"', "checker_wait": 'checker "Wait"', "checker_edit": "checker rewrites"}
+    modes = [m for m in names if (check, m) in saved]
+    base = saved[(check, "alone")]
+    order = sorted(range(len(base)), key=lambda i: (steps(base[i]["q"]), base[i]["main_tokens"]))
+    diff = [steps(base[i]["q"]) for i in order]
+    top = max(s["main_tokens"] for m in modes for s in saved[(check, m)]) * 1.18
+    fig, axes = plt.subplots(len(modes), 1, figsize=(11, 2.1 * len(modes) + 1.1), sharex=True, sharey=True, squeeze=False)
+    for ax, m in zip(axes[:, 0], modes):
+        runs = [saved[(check, m)][i] for i in order]
+        toks = [s["main_tokens"] for s in runs]
+        ax.bar(range(len(runs)), toks, width=0.78, color=[RIGHT if s["right"] else WRONG for s in runs], zorder=2)
+        for x, s in enumerate(runs):
+            if not s["right"]: ax.text(x, s["main_tokens"] + top * 0.015, "✕", ha="center", va="bottom", fontsize=8 if len(runs) <= 80 else 4, color=INK)
+            if s["interrupts"]: ax.plot(x, -top * 0.045, "o", ms=4 if len(runs) <= 80 else 1.8, color=INK, clip_on=False, zorder=3)
+        for x in range(1, len(diff)):
+            if diff[x] != diff[x - 1]: ax.axvline(x - 0.5, color="#dddddd", lw=1, zorder=1)
+        good = sorted(s["main_tokens"] for s in runs if s["right"])
+        ax.set_title(f"{names[m]}: {len(good)}/{len(runs)} right" + (f", typically {good[len(good) // 2]} tokens when right" if good else ""), loc="left", fontsize=10.5, color=INK)
+        ax.set_ylim(0, top); ax.set_xlim(-0.7, len(runs) - 0.3); ax.set_xticks([])
+        ax.tick_params(colors=SOFT, length=0, labelsize=8.5); ax.grid(axis="y", color="#eeeeee", zorder=0)
+        for sp in ax.spines.values(): sp.set_visible(False)
+        ax.axhline(0, color="#bbbbbb", lw=1, zorder=2)
+    for d in sorted(set(diff)):
+        xs = [x for x, v in enumerate(diff) if v == d]
+        axes[-1, 0].text(sum(xs) / len(xs), -top * 0.11, str(d), ha="center", va="top", fontsize=9, color=SOFT)
+    axes[-1, 0].set_xlabel("steps in the official solution (each bar is one question, same position in every panel)", labelpad=28, color=SOFT, fontsize=9)
+    fig.supylabel("tokens the main model wrote", fontsize=9, color=SOFT)
+    fig.suptitle(f"How long each answer took. Check: {check}", x=0.065, ha="left", fontsize=12.5, color=INK)
+    dot = Line2D([], [], marker="o", ls="", ms=5, color=INK)
+    fig.legend([Patch(color=RIGHT), Patch(color=WRONG), dot], ["right", "wrong (✕)", "was interrupted"], loc="upper right", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.99, 0.995))
+    fig.tight_layout(rect=(0, 0, 1, 0.985))
+    fig.savefig(f"tokens_{checks.index(check) + 1}.png", dpi=130, facecolor="white")
+    plt.show()
+
+
+for check in checks: chart(check)
