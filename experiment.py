@@ -191,11 +191,24 @@ def run_batch(probs, mode, check, rng, p_random):
     return S
 
 # %% Run every version
+import gc
 R = {}
+size = BATCH if CHECKER == MODEL else max(1, BATCH // 2)   # two models leave less room, so do fewer questions at once
+
 def go(mode, check, p_random=0.0):
+    global size
     t, rng, out = time.time(), random.Random(SEED), []
-    for i in range(0, len(problems), BATCH):
-        out += run_batch(problems[i:i+BATCH], mode, check, rng, p_random)
+    while len(out) < len(problems):
+        try: done = run_batch(problems[len(out):len(out) + size], mode, check, rng, p_random)
+        except torch.OutOfMemoryError:
+            if size == 1: raise
+            done = None
+        gc.collect(); torch.cuda.empty_cache()
+        if done is None:   # out of memory: redo these questions in smaller groups
+            size //= 2
+            print(f"(memory full, now {size} at a time)", end="", flush=True)
+            continue
+        out += done
         print(".", end="", flush=True)
     R[(check, mode)] = out
     print(f" {mode} [{check}]: {sum(s['right'] for s in out)}/{len(out)} right, {(time.time()-t)/60:.1f} min")
