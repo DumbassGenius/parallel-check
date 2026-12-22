@@ -41,6 +41,8 @@ If `checker_wait` doesn't beat `random_wait`, the timing of the doubts isn't hel
 
 Press the Colab badge, choose a T4 GPU, and press **Run all**. You can write your own check in `CHECKS`, or put `"AI"` to let the main model pick.
 
+`experiment.py` runs the four versions. `analyze.py` then looks at what the interruptions did: whether they were needed, what they fixed or broke, how hard those questions were, and how likely the difference is to be luck.
+
 ## Decisions, and why
 
 - **The rewrite keeps the mistake.** If it were simply erased, the main model would never see itself being wrong, and there would be nothing to learn from.
