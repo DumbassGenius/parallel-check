@@ -1,1 +1,69 @@
 # parallel-check
+
+**Can an AI learn better by having a second mind that watches its thinking, doubts it in its own voice, and is then absorbed?**
+
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/DumbassGenius/parallel-check/blob/main/parallel_check.ipynb)
+
+## The idea
+
+People seem to run small background checks while they think: *is that right? am I assuming something?* Most stay quiet, and one only becomes a conscious thought when something is off. This project tries the same thing with language models:
+
+1. The main model thinks for a bit.
+2. A second model, the checker, reads the new piece. It remembers everything it has read so far.
+3. If it has a doubt, it **rewrites that piece in the main model's own voice**, keeping the mistake and saying what is wrong with it. The main model carries on as if it had the doubt itself.
+4. The **main model chooses what the checker looks for**: a kind of slip, an assumption, a bias. It can change its mind at any time.
+5. With training, the main model should start doing that check by itself. The checker is then free for something new, and the loop repeats.
+
+Example of a rewrite:
+
+> **Before:** She buys 3 boxes of 12, so 3 * 12 = 32 eggs.
+>
+> **After:** She buys 3 boxes of 12, so 3 * 12 = 32 eggs. Wait, that's not right. 3 * 10 is 30 and 3 * 2 is 6, so it should be 36 eggs, not 32.
+
+## Where it's at
+
+- [ ] **Step 1: does the checker help at all, before training?** The code is ready. No results yet.
+- [ ] **Step 2: does the habit stick?** Train with the checker, take it away, and test on new problems. Compare with a copy trained on ordinary right answers.
+- [ ] **Step 3: the loop.** Once one check is absorbed, does the main model move on to a useful new one?
+
+Step 1 compares four versions on grade-school math problems (GSM8K):
+
+| Version | What happens |
+|---|---|
+| `alone` | The main model works by itself |
+| `random_wait` | "Wait, let me double-check that." at random moments |
+| `checker_wait` | The same sentence, when the checker has a doubt |
+| `checker_edit` | The checker rewrites the piece (the real idea) |
+
+If `checker_wait` doesn't beat `random_wait`, the timing of the doubts isn't helping. If `checker_edit` doesn't beat `checker_wait`, the rewriting isn't.
+
+## Run it
+
+Press the Colab badge, choose a T4 GPU, and press **Run all**. You can write your own check in `CHECKS`, or put `"AI"` to let the main model pick.
+
+## Decisions, and why
+
+- **The rewrite keeps the mistake.** If it were simply erased, the main model would never see itself being wrong, and there would be nothing to learn from.
+- **The checker can rewrite only the newest piece.** It reads after every piece, so that is where a new mistake would be.
+- **The checker can't write the final answer.** Otherwise it could quietly become the solver.
+- **Nothing is read twice.** Both models keep their memory and only process what is new.
+- **In training, reward right answers reached quickly,** instead of judging each doubt. Useful doubts should survive and useless ones cost time. One risk is that the quickest answers often have no doubts in them, so training should focus on problems the model usually gets wrong alone.
+
+## Open questions
+
+- Math says when an answer is wrong. What would say that a check for bias or hidden assumptions worked?
+- Would doubt learned on math carry over to made-up facts?
+- If both models think alike, do they share the same blind spots?
+
+## Related work
+
+From a quick search, not a full review. Many of the pieces exist. We haven't found the whole loop, but it may be out there. If you know of it, please open an issue.
+
+- [Self-Correction Bench](https://arxiv.org/abs/2507.02778): models miss their own mistakes but fix the same ones from others, and adding "Wait" helps a lot
+- [PAG](https://arxiv.org/abs/2506.10406) and [Tango](https://arxiv.org/abs/2505.15034): training solving and checking together
+- [RLCER](https://arxiv.org/abs/2602.10885): the model proposes its own criteria for judging its reasoning
+- [SELFCEST](https://arxiv.org/abs/2602.13262): a model learns to hand work to parallel copies of itself
+
+## Joining in
+
+Ideas, doubts and "this already exists" are all welcome. Open an issue, no experience needed.
