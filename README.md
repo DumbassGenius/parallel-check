@@ -22,7 +22,7 @@ Example of a rewrite:
 
 ## Where it's at
 
-- [ ] **Step 1: does the checker help at all, before training?** The code is ready. No results yet.
+- [ ] **Step 1: does the checker help at all, before training?** Not yet, see the results below.
 - [ ] **Step 2: does the habit stick?** Train with the checker, take it away, and test on new problems. Compare with a copy trained on ordinary right answers.
 - [ ] **Step 3: the loop.** Once one check is absorbed, does the main model move on to a useful new one?
 
@@ -37,6 +37,15 @@ Step 1 compares four versions on grade-school math problems (GSM8K):
 
 If `checker_wait` doesn't beat `random_wait`, the timing of the doubts isn't helping. If `checker_edit` doesn't beat `checker_wait`, the rewriting isn't.
 
+### Results so far
+
+**Round 1** (40 questions, one 1.5B model playing both minds): the checker made things worse. Alone got 32 right, and with the checker rewriting it got 29: 0 fixed, 3 broken. With so few questions that gap could be luck, but the rewrites themselves showed two clear problems:
+
+- The checker rewrote pieces that were fine, and never kept the mistake or said what was wrong. **Changed:** it must now quote the exact wrong words and say why. If the quote isn't really in the text, the doubt is thrown out.
+- When asked to choose its own check, the main model did so on only 8 of 40 questions, and mostly wrote facts instead of something to watch for. **Changed:** its first words are now "WATCH: Am I", so it always starts with a question about its own thinking.
+
+The checker is also a bigger model now (3B). First we want to know if good doubts help at all, then how small the checker can be.
+
 ## Run it
 
 Press the Colab badge, choose a T4 GPU, and press **Run all**. You can write your own check in `CHECKS`, or put `"AI"` to let the main model pick.
@@ -45,7 +54,7 @@ Press the Colab badge, choose a T4 GPU, and press **Run all**. You can write you
 
 ## Decisions, and why
 
-- **The rewrite keeps the mistake.** If it were simply erased, the main model would never see itself being wrong, and there would be nothing to learn from.
+- **The rewrite keeps the mistake.** The piece stays as it was up to the mistake, then the doubt follows, and the rest is dropped. If the mistake were simply erased, the main model would never see itself being wrong, and there would be nothing to learn from.
 - **The checker can rewrite only the newest piece.** It reads after every piece, so that is where a new mistake would be.
 - **The checker can't write the final answer.** Otherwise it could quietly become the solver.
 - **Nothing is read twice.** Both models keep their memory and only process what is new.

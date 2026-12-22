@@ -9,10 +9,14 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from datasets import load_dataset
 assert torch.cuda.is_available(), "No GPU. Runtime > Change runtime type > T4 GPU, then Run all again."
 
-if globals().get("loaded") != MODEL:  # keep the model between runs
+CHECKER = globals().get("CHECKER", "Qwen/Qwen2.5-3B-Instruct")  # set CHECKER in the settings cell to change it
+if globals().get("loaded") != (MODEL, CHECKER):  # keep the models between runs
+    load = lambda name: AutoModelForCausalLM.from_pretrained(name).to(torch.float16).to("cuda").eval()
     tok = AutoTokenizer.from_pretrained(MODEL)
-    model = AutoModelForCausalLM.from_pretrained(MODEL).to(torch.float16).to("cuda").eval()
-    loaded = MODEL
+    model = load(MODEL)
+    checker_model = model if CHECKER == MODEL else load(CHECKER)
+    loaded = (MODEL, CHECKER)
+assert tok.get_vocab() == AutoTokenizer.from_pretrained(CHECKER).get_vocab(), "MODEL and CHECKER must share a tokenizer (e.g. both Qwen2.5)"
 EOS = tok.convert_tokens_to_ids("<|im_end|>")
 data = load_dataset("openai/gsm8k", "main", split="test").shuffle(seed=SEED).select(range(N_PROBLEMS))
 problems = [{"q": d["question"], "gold": float(d["answer"].split("####")[1].replace(",", ""))} for d in data]
@@ -30,8 +34,8 @@ def has_newline(t):
 class Mind:
     """A batch of ongoing trains of thought. It remembers what it has read, so only new text is ever processed.
     Forgetting a piece = hiding those tokens, which is how an edit replaces the model's own words."""
-    def __init__(self, n):
-        self.n, self.dev = n, next(model.parameters()).device
+    def __init__(self, n, net):
+        self.n, self.net, self.dev = n, net, next(net.parameters()).device
         self.cache, self.logits = DynamicCache(), None
         self.mask = torch.zeros(n, 0, dtype=torch.long, device=self.dev)
 
@@ -46,9 +50,9 @@ class Mind:
         new = torch.tensor([[0] * (w - len(p)) + [1] * len(p) for p in pieces], device=self.dev)
         self.mask = torch.cat([self.mask, new], 1)
         pos = (self.mask.cumsum(1) - 1).clamp(min=0)[:, -w:]
-        h = model.model(input_ids=ids, attention_mask=self.mask, position_ids=pos,
+        h = self.net.model(input_ids=ids, attention_mask=self.mask, position_ids=pos,
                         past_key_values=self.cache, use_cache=True).last_hidden_state[:, -1:]
-        logits = model.lm_head(h)[:, 0].float()
+        logits = self.net.lm_head(h)[:, 0].float()
         if self.logits is None: self.logits = logits
         else:
             got = torch.tensor([len(p) > 0 for p in pieces], device=self.dev)
@@ -72,17 +76,29 @@ class Mind:
 # %% Prompts and the back-and-forth
 MAIN_SYS = "Solve the math problem step by step. Put the final number in \\boxed{}."
 PICK_SYS = MAIN_SYS + """
-A second mind reads along while you think, and steps in if it notices what you asked it to watch for. You choose its job. It can be anything: a kind of slip, an assumption you are making, a bias, a fact you might misread.
-Start with one line in the form "WATCH: <what to watch for>", specific to this problem. Whenever something else becomes more worth watching, write a new WATCH line. Then keep solving."""
-CHECK_SYS = """You are the second mind of someone thinking through a problem. You get their thinking piece by piece. Your only job is to watch for one thing, which you will be told. Unfinished thinking is not a mistake.
+A second mind reads along while you think, and steps in if it notices the thing you asked it to watch for. Before you start, choose its job: the mistake you are most likely to make on this particular problem. Write it as one question about your own thinking, on one line. For example:
+WATCH: Am I mixing up the amount per week and the amount per month?
+WATCH: Am I assuming the discount applies to every item?
+Do not solve anything in that line. After it, solve the problem as usual. If something else becomes more worth watching later, write a new WATCH line."""
+PICK_START = "WATCH: Am I"   # the main model's first words are filled in, so it always chooses a job, as a question
+CHECK_SYS = """You are the second mind of someone thinking through a problem. You get their thinking piece by piece. Your only job is to watch for one thing, which you will be told.
+Most pieces are fine. Unfinished thinking, a missing next step or clumsy wording is NOT a mistake. Only doubt a statement that is actually wrong, and that you can point at.
 After every piece, reply in exactly this format:
-CHECK: one short sentence on what you see in the new piece
+CHECK: test the new piece yourself in one or two short sentences
 VERDICT: OK or DOUBT
-REWRITE: if DOUBT, rewrite the whole new piece, otherwise none
+Only if the verdict is DOUBT, add two more lines:
+WRONG: the exact words that are wrong, copied from the new piece
+BECAUSE: one or two short sentences saying what is wrong and what it should be
 
-The REWRITE replaces the new piece in their mind, so write it as their own thinking, in first person. Keep the part that went wrong, then notice it and say exactly what is wrong and why. Do not solve the rest of the problem.
 Example NEW PIECE: She buys 3 boxes of 12, so 3 * 12 = 32 eggs.
-Example REWRITE: She buys 3 boxes of 12, so 3 * 12 = 32 eggs. Wait, that's not right. 3 * 10 is 30 and 3 * 2 is 6, so it should be 36 eggs, not 32."""
+CHECK: 3 * 10 is 30 and 3 * 2 is 6, so 3 * 12 is 36.
+VERDICT: DOUBT
+WRONG: 3 * 12 = 32
+BECAUSE: 3 * 10 is 30 and 3 * 2 is 6, so it should be 36, not 32.
+
+Example NEW PIECE: First I need the total number of eggs. She buys 3 boxes of 12.
+CHECK: The problem does say 3 boxes of 12, and nothing has been calculated yet.
+VERDICT: OK"""
 WAIT = "\n\nWait, let me double-check that.\n\n"
 
 def turn(role, text): return f"<|im_start|>{role}\n{text}<|im_end|>\n"
@@ -96,27 +112,29 @@ def final_answer(text):
 
 def watch_lines(text): return [w.strip() for w in re.findall(r"WATCH:[ *]*(.+)\n", text)]
 
-def parse_check(out):
-    "Returns the rewritten piece, or None if the checker is happy or gave nothing usable."
-    if not re.search(r"VERDICT:\W*DOUBT", out, re.I): return None
-    m = re.search(r"REWRITE:[ *]*(.+)", out, re.S)
-    t = m.group(1).split("\\boxed")[0].strip() if m else ""   # it may not hand over a final answer
-    ends = [m.end() for m in re.finditer(r"[.!?](?=\s|$)|\n", t)]
-    t = t[:ends[-1]].strip() if ends else ""                  # drop a half-written last sentence
-    return None if not t or re.match(r"none\b", t, re.I) else t
+def wants_to_doubt(out): return bool(re.search(r"VERDICT:\W*DOUBT", out, re.I))
 
-def rebuild(piece, rewrite):
-    "The rewrite stands in for the whole new piece. Any WATCH line in it is kept."
-    kept = "".join(l for l in re.findall(r"WATCH:.*\n", piece) if l.strip() not in rewrite)
-    lead = piece[:len(piece) - len(piece.lstrip())]
-    return lead + kept + rewrite + "\n"
+def rewrite_piece(piece, out):
+    """The new piece, rewritten as the main model's own doubt: everything up to and including the mistake, then what is
+    wrong with it. What came after the mistake is dropped. None if the checker is happy, or can't point at real words."""
+    wrong = re.search(r"WRONG:[ *]*(.+)", out); because = re.search(r"BECAUSE:[ *]*(.+)", out)
+    if not wants_to_doubt(out) or not wrong or not because: return None
+    words = wrong.group(1).strip().strip("\"'`*.").split()
+    why = because.group(1).split("\\boxed")[0].strip()          # it may not hand over a final answer
+    if len("".join(words)) < 3 or len(why) < 3: return None
+    found = re.search(r"\s+".join(map(re.escape, words)), piece, re.I)
+    if not found: return None
+    end = piece.find("\n", found.end())
+    return piece[:end if end >= 0 else len(piece)].rstrip() + "\n\nWait, that's not right. " + why + "\n\n"
 
 def run_batch(probs, mode, check, rng, p_random):
     ai = check == "AI"
     S = [{"q": p["q"], "gold": p["gold"], "text": "", "unread": "", "done": False, "job": None if ai else check, "jobs": [],
-          "told": None, "main_tokens": 0, "check_tokens": 0, "interrupts": 0, "chances": 0, "edits": []} for p in probs]
-    main, checker = Mind(len(S)), Mind(len(S))
-    main.read([encode(turn("system", PICK_SYS if ai else MAIN_SYS) + turn("user", s["q"]) + OPEN) for s in S])
+          "told": None, "main_tokens": 0, "check_tokens": 0, "interrupts": 0, "chances": 0, "thrown_out": 0, "edits": []} for p in probs]
+    main, checker = Mind(len(S), model), Mind(len(S), checker_model)
+    main.read([encode(turn("system", PICK_SYS if ai else MAIN_SYS) + turn("user", s["q"]) + OPEN + (PICK_START if ai else "")) for s in S])
+    if ai:
+        for s in S: s["text"] = s["unread"] = PICK_START
     if mode.startswith("checker"): checker.read([encode(turn("system", CHECK_SYS)) for _ in S])
     closed = [True] * len(S)
     while not all(s["done"] for s in S):
@@ -150,14 +168,16 @@ def run_batch(probs, mode, check, rng, p_random):
             replies = checker.write(can, CHECK_TOKENS)
             for b, (s, ids) in enumerate(zip(S, replies)):
                 if can[b]: s["check_tokens"] += len(ids); closed[b] = EOS in ids
-            doubts = [parse_check(decode(ids)) if c else None for c, ids in zip(can, replies)]
+            replies = [decode(ids) for ids in replies]
+            doubts = [rewrite_piece(p, out) if c else None for c, p, out in zip(can, pieces, replies)]
+            for s, d, out in zip(S, doubts, replies): s["thrown_out"] += wants_to_doubt(out) and not d
         adds = [[] for _ in S]
         for b, (s, d) in enumerate(zip(S, doubts)):
             s["chances"] += can[b]
             if not d: continue
             s["interrupts"] += 1
             if mode == "checker_edit":
-                after = rebuild(pieces[b], d)
+                after = d
                 s["edits"].append([s["job"], pieces[b], after])
                 s["text"] = s["text"][:len(s["text"]) - len(pieces[b])] + after
                 main.forget(b, start, end)            # the old piece leaves its mind...
@@ -196,7 +216,7 @@ json.dump([{"check": c, "mode": m, "runs": r} for (c, m), r in R.items()], open(
 # %% Report
 print("===== COPY FROM HERE =====")
 n = len(problems)
-print(f"{MODEL}  n={n}  chunk={CHUNK}")
+print(f"main {MODEL}  checker {CHECKER}  n={n}  chunk={CHUNK}")
 for check in CHECKS:
     base = R[(check, "alone")]
     modes = ["alone", "random_wait", "checker_wait", "checker_edit"]
@@ -214,6 +234,7 @@ for check in CHECKS:
         g = [c["interrupts"] > 0 for c, b in zip(R[(check, "checker_edit")], base) if b["right"] == want]
         return 100 * sum(g) / max(1, len(g))
     print(f"stepped in on {doubted(False):.0f}% of problems it gets wrong alone, {doubted(True):.0f}% of ones it gets right")
+    print(f"doubts thrown out because it couldn't point at the wrong words: {sum(s['thrown_out'] for s in R[(check, 'checker_edit')])}")
     if check == "AI":
         jobs = [s["jobs"] for s in R[(check, "checker_edit")]]
         print(f"chose a job on {sum(len(j) > 0 for j in jobs)}/{n}, changed it on {sum(len(set(j)) > 1 for j in jobs)}/{n}. Examples:")
